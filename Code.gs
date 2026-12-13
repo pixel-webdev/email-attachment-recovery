@@ -3,9 +3,7 @@ const STATE_FILE_NAME = 'email-docs-sync-state.json';
 const QUERY = 'has:attachment (in:inbox OR in:sent)';
 const BATCH_SIZE = 50;
 const MAX_RUNTIME_MS = 4.5 * 60 * 1000;
-const ALLOWED_EXTS = new Set([
-  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'zip'
-]);
+const MIN_INLINE_IMAGE_BYTES = 50 * 1024;
 
 function syncAllEmailAttachments() {
   const startTime = Date.now();
@@ -44,19 +42,9 @@ function syncAllEmailAttachments() {
 
   let savedCount = 0;
   let skippedDupCount = 0;
-  let skippedInlineCount = 0;
+  let skippedNoNameCount = 0;
+  let skippedSmallInlineCount = 0;
   let errorCount = 0;
-
-  function isAllowedAttachment_(att) {
-    const name = (att.getName() || '').trim();
-    if (!name) return false;
-    const mime = (att.getContentType() || '').toLowerCase();
-    const extMatch = name.toLowerCase().match(/\.([a-z0-9]+)$/);
-    const ext = extMatch ? extMatch[1] : '';
-    if (ALLOWED_EXTS.has(ext)) return true;
-    if (mime && !mime.startsWith('image/')) return true;
-    return false;
-  }
 
   function makeUniqueName_(origName, msgDate, msgId, attIdx) {
     const names = getExistingNames_();
@@ -75,9 +63,54 @@ function syncAllEmailAttachments() {
     return candidate;
   }
 
+  // Save one attachment (regular or inline) with content-hash + name/size dedup
+  // and safe unique filenames. Returns true when handled (saved or duplicate),
+  // false on error so the caller leaves the key unprocessed for a retry.
+  function saveAttachment_(att, key, msgId, msgDate, attIdx) {
+    try {
+      const origName = (att.getName() || '').trim() ||
+        ('attachment_' + Utilities.formatDate(msgDate, Session.getScriptTimeZone(), 'yyyy-MM-dd') + '_' + msgId.slice(-6) + '_' + attIdx);
+      const blob = att.copyBlob();
+      const bytes = blob.getBytes();
+      const hashBytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
+      const hash = hashBytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
+
+      if (state.contentHashes[hash]) {
+        skippedDupCount++;
+        state.processedKeys[key] = 1;
+        return true;
+      }
+
+      // Skip files already present in Email Docs before this script ran (matched by exact name + byte size)
+      const nameSizeKey = origName + ':' + bytes.length;
+      if (state.existingNameSize[nameSizeKey]) {
+        state.contentHashes[hash] = origName;
+        state.processedKeys[key] = 1;
+        skippedDupCount++;
+        return true;
+      }
+
+      const uniqueName = makeUniqueName_(origName, msgDate, msgId, attIdx);
+      folder.createFile(blob).setName(uniqueName);
+      getExistingNames_().add(uniqueName);
+
+      state.contentHashes[hash] = uniqueName;
+      state.existingNameSize[uniqueName + ':' + bytes.length] = 1;
+      state.processedKeys[key] = 1;
+      savedCount++;
+      return true;
+    } catch (err) {
+      errorCount++;
+      Logger.log('Error on msg ' + msgId + ' att ' + attIdx + ' (' + att.getName() + '): ' + err);
+      return false;
+    }
+  }
+
   function processMessage_(message) {
     const msgId = message.getId();
     const msgDate = message.getDate();
+
+    // 1. All regular (non-inline) attachments, any type, any size
     const attachments = message.getAttachments({
       includeInlineImages: false,
       includeAttachments: true
@@ -86,48 +119,37 @@ function syncAllEmailAttachments() {
     for (let i = 0; i < attachments.length; i++) {
       const key = msgId + ':' + i;
       if (state.processedKeys[key]) continue;
+      saveAttachment_(attachments[i], key, msgId, msgDate, i);
+    }
 
-      const att = attachments[i];
-      if (!isAllowedAttachment_(att)) {
-        skippedInlineCount++;
+    // 2. Inline images: save those >= 50 KB (real pasted photos),
+    //    skip tiny ones (signature logos, icons, tracking pixels)
+    const inlineImages = message.getAttachments({
+      includeInlineImages: true,
+      includeAttachments: false
+    });
+
+    for (let j = 0; j < inlineImages.length; j++) {
+      const key = msgId + ':inline:' + j;
+      if (state.processedKeys[key]) continue;
+
+      const att = inlineImages[j];
+      let size;
+      try {
+        size = att.getBytes().length;
+      } catch (err) {
+        errorCount++;
+        Logger.log('Error sizing inline image on msg ' + msgId + ' #' + j + ': ' + err);
+        continue;
+      }
+
+      if (size < MIN_INLINE_IMAGE_BYTES) {
+        skippedSmallInlineCount++;
         state.processedKeys[key] = 1;
         continue;
       }
 
-      try {
-        const origName = att.getName().trim();
-        const blob = att.copyBlob();
-        const bytes = blob.getBytes();
-        const hashBytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
-        const hash = hashBytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
-
-        if (state.contentHashes[hash]) {
-          skippedDupCount++;
-          state.processedKeys[key] = 1;
-          continue;
-        }
-
-        // Skip files already present in Email Docs before this script ran (matched by exact name + byte size)
-        const nameSizeKey = origName + ':' + bytes.length;
-        if (state.existingNameSize[nameSizeKey]) {
-          state.contentHashes[hash] = origName;
-          state.processedKeys[key] = 1;
-          skippedDupCount++;
-          continue;
-        }
-
-        const uniqueName = makeUniqueName_(origName, msgDate, msgId, i);
-        folder.createFile(blob).setName(uniqueName);
-        getExistingNames_().add(uniqueName);
-
-        state.contentHashes[hash] = uniqueName;
-        state.existingNameSize[uniqueName + ':' + bytes.length] = 1;
-        state.processedKeys[key] = 1;
-        savedCount++;
-      } catch (err) {
-        errorCount++;
-        Logger.log('Error on msg ' + msgId + ' att #' + i + ' (' + att.getName() + '): ' + err);
-      }
+      saveAttachment_(att, key, msgId, msgDate, 'inline' + j);
     }
   }
 
@@ -139,7 +161,7 @@ function syncAllEmailAttachments() {
     }
     if (Date.now() - startTime > MAX_RUNTIME_MS) {
       saveState_(state);
-      Logger.log('Paused during recent scan. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped inline/img: ' + skippedInlineCount + ', Errors: ' + errorCount);
+      Logger.log('Paused during recent scan. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped unnamed: ' + skippedNoNameCount + ', Skipped small inline: ' + skippedSmallInlineCount + ', Errors: ' + errorCount);
       return;
     }
   }
@@ -153,7 +175,7 @@ function syncAllEmailAttachments() {
         state.backfillDone = true;
         state.backfillOffset = 0;
         saveState_(state);
-        Logger.log('Backfill complete! Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped inline/img: ' + skippedInlineCount + ', Errors: ' + errorCount);
+        Logger.log('Backfill complete! Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped unnamed: ' + skippedNoNameCount + ', Skipped small inline: ' + skippedSmallInlineCount + ', Errors: ' + errorCount);
         return;
       }
 
@@ -163,7 +185,7 @@ function syncAllEmailAttachments() {
         }
         if (Date.now() - startTime > MAX_RUNTIME_MS) {
           saveState_(state);
-          Logger.log('Paused backfill at offset ' + (state.backfillOffset || 0) + '. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped inline/img: ' + skippedInlineCount + ', Errors: ' + errorCount);
+          Logger.log('Paused backfill at offset ' + (state.backfillOffset || 0) + '. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped unnamed: ' + skippedNoNameCount + ', Skipped small inline: ' + skippedSmallInlineCount + ', Errors: ' + errorCount);
           return;
         }
       }
@@ -174,7 +196,7 @@ function syncAllEmailAttachments() {
   }
 
   saveState_(state);
-  Logger.log('Run complete. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped inline/img: ' + skippedInlineCount + ', Errors: ' + errorCount);
+  Logger.log('Run complete. Saved: ' + savedCount + ', Skipped dups: ' + skippedDupCount + ', Skipped unnamed: ' + skippedNoNameCount + ', Skipped small inline: ' + skippedSmallInlineCount + ', Errors: ' + errorCount);
 }
 
 function getOrCreateFolder_(name) {
